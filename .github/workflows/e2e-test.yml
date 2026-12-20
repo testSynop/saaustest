@@ -1,46 +1,137 @@
-name: CI-Polaris
+# .github/workflows/blackduck-all-scans.yml
+#
+# Runs Polaris, Black Duck SCA and Coverity in ONE workflow.
+# The three scans are separate jobs that run in parallel, so one failing
+# (e.g. bad credentials) does not hide the results of the others.
+#
+# Required repository configuration (Settings > Secrets and variables > Actions)
+#
+#   Polaris
+#     vars.POLARIS_SERVER_URL        e.g. https://polaris.blackduck.com
+#     secrets.POLARIS_ACCESS_TOKEN
+#
+#   Black Duck SCA
+#     vars.BLACKDUCKSCA_URL          e.g. https://your-company.app.blackduck.com
+#     secrets.BLACKDUCKSCA_TOKEN
+#
+#   Coverity
+#     vars.COVERITY_URL              e.g. https://coverity.example.com
+#     secrets.COVERITY_USER
+#     secrets.COVERITY_PASSPHRASE
+
+name: Black Duck - Polaris + SCA + Coverity
+
 on:
   push:
-    branches: [ main, develop, stage ]
+    branches: [main, master, develop]
   pull_request:
-    branches: [ polaris ]
+    branches: [main, master, develop]
+  workflow_dispatch:
+    inputs:
+      run_polaris:
+        description: Run Polaris
+        type: boolean
+        default: true
+      run_sca:
+        description: Run Black Duck SCA
+        type: boolean
+        default: true
+      run_coverity:
+        description: Run Coverity
+        type: boolean
+        default: true
 
+# Needed for PR comments and SARIF/issue features
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build:
-    runs-on: [ubuntu-latest]
-    timeout-minutes: 20
+  # ---------------------------------------------------------------- Polaris
+  polaris:
+    name: Polaris (SAST + SCA)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_polaris }}
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout Source
-        uses: actions/checkout@v3
-      - name: Bridge Bundle - AIRGAP
-        uses: blackduck-inc/black-duck-security-scan@bridge-package-manager
+        uses: actions/checkout@v5
+
+      - name: Polaris Scan
+        uses: blackduck-inc/black-duck-security-scan@v2
         with:
-          ### SCANNING: Required fields
-          bridgecli_download_url: 'https://repo.blackduck.com/bds-integrations-release/com/blackduck/integration/bridge/binaries/bridge-cli-bundle/3.3.0/bridge-cli-bundle-3.3.0-linux64.zip'
-          #'https://repo.blackduck.com/bds-integrations-release/com/blackduck/integration/bridge/binaries/bridge-cli-thin-client/3.0.87/bridge-cli-macos_arm.zip'
-          #bridgecli_download_version: '3'
-          #bridgecli_base_url: 'https://repo.blackduck.com/bds-integrations-release/com/blackduck/integration/bridge/binaries/'
-          #bridgecli_install_directory: '/Users/kirann/.blackduck/integrations'
           polaris_server_url: ${{ vars.POLARIS_SERVER_URL }}
           polaris_access_token: ${{ secrets.POLARIS_ACCESS_TOKEN }}
-          #include_diagnostics: true
-          polaris_assessment_types: "SCA, SAST"
-          #polaris_reports_sarif_create: true
-          #network_airgap: true
-          enable_bridgecli_thin_client: true
-          #enable_workflow_update:  true
-          #polaris_workflow_version: '3.0.71'
-          #bridgecli_registry_url: 'https://repo.blackduck.com/bds-integrations-release/com/blackduck/integration/bridge/package-manager/registries/registry.json'
-          #polaris_prComment_enabled: true 
-          github_token: ${{ secrets.GITHUB_TOKEN }} # Required when polaris_upload_sarif_report is set as true
-#      - name: Cleanup Bridge CLI Files
-#        run: |
-#          if [ -d "/Users/kirann/.blackduck/integrations/bridge-cli-thin-client" ]; then
-#            echo "Cleaning up bridge-cli-thin-client files..."
-#            rm -rf /Users/kirann/.blackduck/integrations/bridge-cli-thin-client/*
-#            echo "Cleanup completed"
-#          else
-#            echo "Directory /Users/kirann/.blackduck/integrations/bridge-cli-thin-client does not exist, skipping cleanup"
-#          fi
+          polaris_application_name: ${{ github.event.repository.name }}
+          polaris_project_name: ${{ github.event.repository.name }}
+          polaris_assessment_types: "SCA,SAST"
+          # Uncomment to add PR comments (needs github_token)
+          # github_token: ${{ secrets.GITHUB_TOKEN }}
+          # polaris_prComment_enabled: true
 
+  # ------------------------------------------------------- Black Duck SCA
+  blackduck-sca:
+    name: Black Duck SCA
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_sca }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v5
+
+      # Add a build/setup step here if Detect needs your package manager,
+      # e.g. actions/setup-java, actions/setup-node, actions/setup-python
+
+      - name: Black Duck SCA Scan
+        uses: blackduck-inc/black-duck-security-scan@v2
+        env:
+          DETECT_PROJECT_NAME: ${{ github.event.repository.name }}
+        with:
+          blackducksca_url: ${{ vars.BLACKDUCKSCA_URL }}
+          blackducksca_token: ${{ secrets.BLACKDUCKSCA_TOKEN }}
+          # Full "intelligent" scan on push, rapid scan on pull requests
+          blackducksca_scan_full: ${{ github.event_name != 'pull_request' }}
+          # PR comments (SCM token required)
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          blackducksca_prcomment_enabled: true
+          # blackducksca_scan_failure_severities: "BLOCKER,CRITICAL"
+
+  # --------------------------------------------------------------- Coverity
+  coverity:
+    name: Coverity
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_coverity }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v5
+
+      # Coverity rejects stream names containing "/", so sanitise the branch.
+      # On PRs, github.ref_name is "123/merge", so use the base branch instead.
+      - name: Build Coverity stream name
+        run: |
+          BRANCH="${{ github.base_ref || github.ref_name }}"
+          echo "COVERITY_STREAM=${{ github.event.repository.name }}-${BRANCH//\//-}" >> "$GITHUB_ENV"
+
+      # Compiled languages (Java, C/C++, C#, Go...) need a build:
+      # - uses: actions/setup-java@v4
+      #   with: { distribution: temurin, java-version: 17 }
+
+      - name: Coverity Scan
+        uses: blackduck-inc/black-duck-security-scan@v2
+        with:
+          coverity_url: ${{ vars.COVERITY_URL }}
+          coverity_user: ${{ secrets.COVERITY_USER }}
+          coverity_passphrase: ${{ secrets.COVERITY_PASSPHRASE }}
+          coverity_project_name: ${{ github.event.repository.name }}
+          coverity_stream_name: ${{ env.COVERITY_STREAM }}
+          # Coverity Connect (self-hosted) users:
+          # coverity_local: true
+          # Compiled languages:
+          # coverity_build_command: "mvn -B -DskipTests package"
+          # coverity_clean_command: "mvn -B clean"
+          # PR comments:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          coverity_prcomment_enabled: ${{ github.event_name == 'pull_request' }}
