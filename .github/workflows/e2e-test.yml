@@ -4,6 +4,9 @@
 # The three scans are separate jobs that run in parallel, so one failing
 # (e.g. bad credentials) does not hide the results of the others.
 #
+# On manual runs (Actions > Run workflow) you pick which product(s) to run.
+# On push / pull_request, all three run.
+#
 # Required repository configuration (Settings > Secrets and variables > Actions)
 #
 #   Polaris
@@ -28,18 +31,18 @@ on:
     branches: [main, master, develop]
   workflow_dispatch:
     inputs:
-      run_polaris:
-        description: Run Polaris
-        type: boolean
-        default: true
-      run_sca:
-        description: Run Black Duck SCA
-        type: boolean
-        default: true
-      run_coverity:
-        description: Run Coverity
-        type: boolean
-        default: true
+      product:
+        description: Which product to run
+        type: choice
+        default: all
+        options:
+          - all
+          - polaris
+          - blackduck-sca
+          - coverity
+          - polaris + blackduck-sca
+          - polaris + coverity
+          - blackduck-sca + coverity
 
 # Needed for PR comments and SARIF/issue features
 permissions:
@@ -55,7 +58,10 @@ jobs:
   # ---------------------------------------------------------------- Polaris
   polaris:
     name: Polaris (SAST + SCA)
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_polaris }}
+    if: >-
+      ${{ github.event_name != 'workflow_dispatch'
+          || inputs.product == 'all'
+          || contains(inputs.product, 'polaris') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Source
@@ -76,7 +82,10 @@ jobs:
   # ------------------------------------------------------- Black Duck SCA
   blackduck-sca:
     name: Black Duck SCA
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_sca }}
+    if: >-
+      ${{ github.event_name != 'workflow_dispatch'
+          || inputs.product == 'all'
+          || contains(inputs.product, 'blackduck-sca') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Source
@@ -102,7 +111,10 @@ jobs:
   # --------------------------------------------------------------- Coverity
   coverity:
     name: Coverity
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_coverity }}
+    if: >-
+      ${{ github.event_name != 'workflow_dispatch'
+          || inputs.product == 'all'
+          || contains(inputs.product, 'coverity') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Source
@@ -110,10 +122,14 @@ jobs:
 
       # Coverity rejects stream names containing "/", so sanitise the branch.
       # On PRs, github.ref_name is "123/merge", so use the base branch instead.
+      # Values are passed via env (not interpolated into the script) to avoid
+      # script injection from attacker-controlled branch names.
       - name: Build Coverity stream name
+        env:
+          BRANCH_RAW: ${{ github.base_ref || github.ref_name }}
+          REPO: ${{ github.event.repository.name }}
         run: |
-          BRANCH="${{ github.base_ref || github.ref_name }}"
-          echo "COVERITY_STREAM=${{ github.event.repository.name }}-${BRANCH//\//-}" >> "$GITHUB_ENV"
+          echo "COVERITY_STREAM=${REPO}-${BRANCH_RAW//\//-}" >> "$GITHUB_ENV"
 
       # Compiled languages (Java, C/C++, C#, Go...) need a build:
       # - uses: actions/setup-java@v4
